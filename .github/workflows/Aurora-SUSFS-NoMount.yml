@@ -1,0 +1,164 @@
+name: Aurora Kernel - SUSFS + NoMount
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: 'Motorola device'
+        type: choice
+        required: true
+        default: sanders
+        options:
+          - sanders
+          - deen
+      overclock:
+        description: 'Enable CPU/GPU overclock (use with caution)'
+        type: boolean
+        required: true
+        default: false
+  push:
+    branches:
+      - ci/susfs-nomount-actions
+    paths:
+      - '.github/workflows/Aurora-SUSFS-NoMount.yml'
+      - 'build.sh'
+      - 'arch/arm64/configs/**'
+      - 'drivers/kernelsu/**'
+      - 'fs/nomount/**'
+      - 'fs/susfs.c'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aurora-susfs-nomount-${{ github.ref }}-${{ github.event.inputs.device || 'sanders' }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ${{ github.event.inputs.device || 'sanders' }} - SUSFS + NoMount
+    runs-on: ubuntu-22.04
+    timeout-minutes: 330
+    env:
+      DEVICE: ${{ github.event.inputs.device || 'sanders' }}
+      WITH_KSU: '1'
+      WITH_SUSFS: '1'
+      WITH_OC: ${{ github.event.inputs.overclock == 'true' && '1' || '0' }}
+      JOBS: '2'
+      DEBIAN_FRONTEND: noninteractive
+
+    steps:
+      - name: Checkout selected revision
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install host tools and cross compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            libncurses-dev device-tree-compiler zip unzip git curl \
+            python3 python-is-python3 gcc-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabi binutils-aarch64-linux-gnu \
+            ccache rsync xz-utils
+
+      - name: Verify source and requested features
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "arch/arm64/configs/${DEVICE}_defconfig"
+          test -f arch/arm64/configs/susfs-nomount.config
+          test -f fs/susfs.c
+          test -f fs/nomount/nomount.c
+          test -f drivers/kernelsu/Kconfig
+          grep -q '^CONFIG_KSU=y$' arch/arm64/configs/susfs-nomount.config
+          grep -q '^CONFIG_KSU_SUSFS=y$' arch/arm64/configs/susfs-nomount.config
+          grep -q '^CONFIG_NOMOUNT=y$' arch/arm64/configs/susfs-nomount.config
+          grep -q 'SUSFS_VERSION "v2.4.0"' include/linux/susfs.h
+          bash -n build.sh
+
+      - name: Build flashable kernel ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x ./build.sh
+          if [[ "$WITH_OC" == '1' ]]; then
+            ./build.sh --device="$DEVICE" --susfs --oc --jobs="$JOBS"
+          else
+            ./build.sh --device="$DEVICE" --susfs --no-oc --jobs="$JOBS"
+          fi
+
+      - name: Verify active kernel configuration
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f out/.config ]]; then
+            echo 'Kernel .config is missing (build may have failed before configuration)' >&2
+            exit 1
+          fi
+          required=(
+            CONFIG_KSU
+            CONFIG_KSU_SUSFS
+            CONFIG_NOMOUNT
+            CONFIG_KSU_SUSFS_SUS_PATH
+            CONFIG_KSU_SUSFS_SUS_MOUNT
+            CONFIG_KSU_SUSFS_SUS_KSTAT
+            CONFIG_KSU_SUSFS_SPOOF_UNAME
+            CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
+            CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+            CONFIG_KSU_SUSFS_OPEN_REDIRECT
+            CONFIG_KSU_SUSFS_SUS_MAP
+            CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+          )
+          for option in "${required[@]}"; do
+            if ! grep -qx "${option}=y" out/.config; then
+              echo "::error::Required feature ${option}=y is not enabled" >&2
+              exit 1
+            fi
+          done
+          cp out/.config "aurora-${DEVICE}-susfs-nomount.config"
+          echo 'SUSFS + NoMount features confirmed in generated .config'
+
+      - name: Validate output package
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          packages=(Aurora-Kernel-"$DEVICE"-*-BakaSU-SUSFS-NoOC.zip)
+          if [[ "$WITH_OC" == '1' ]]; then
+            packages=(Aurora-Kernel-"$DEVICE"-*-BakaSU-SUSFS-OC.zip)
+          fi
+          if (( ${#packages[@]} == 0 )); then
+            echo 'Missing flashable ZIP' >&2
+            exit 1
+          fi
+          for package in "${packages[@]}"; do
+            unzip -t "$package" >/dev/null
+            sha256sum "$package" | tee -a SHA256SUMS
+            echo "Validated $package"
+          done
+
+      - name: Upload build log and generated config
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: config-${{ env.DEVICE }}-${{ github.run_number }}
+          path: |
+            out/.config
+            aurora-*.config
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload flashable ZIP
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Aurora-${{ env.DEVICE }}-SUSFS-NoMount-${{ github.run_number }}
+          path: |
+            Aurora-Kernel-*.zip
+            SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
